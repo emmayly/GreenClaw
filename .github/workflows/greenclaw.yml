@@ -1,5 +1,18 @@
 name: GreenClaw
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "src/**"
+      - "scripts/**"
+      - "extensions/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - ".github/workflows/greenclaw.yml"
+concurrency:
+  group: greenclaw-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
