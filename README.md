@@ -70,3 +70,16 @@ node scripts/greenclaw/smoke.mjs
 The second command requires a built checkout. It starts an isolated OpenClaw CLI with a temporary workspace and a loopback model fixture. The first response requests the real OpenClaw `read` tool. The test checks that the file contents reach the second request and that GreenClaw observes both requests and the completed tool. No provider account is needed.
 
 The optional [simulator](scripts/greenclaw/simulate.mjs) uses the same planner. Run `node --import tsx scripts/greenclaw/simulate.mjs scripts/greenclaw/two-grids.json` for a synthetic two-grid example.
+
+## Citing GreenClaw
+
+If you use GreenClaw in your research, please consider citing our paper using the following BibTeX entry.
+
+```bibtex
+@unpublished{greenclaw2026,
+  author = {Anonymous},
+  title  = {{GreenClaw}: Carbon Emission Mitigation for Autonomous {AI} Agents},
+  year   = {2026},
+  note   = {Research manuscript}
+}
+```
