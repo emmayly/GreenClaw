@@ -1,0 +1,19 @@
+{
+  "name": "greenclaw",
+  "version": "0.1.0",
+  "description": "Deadline-aware carbon scheduling for OpenClaw agents",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.16"
+  },
+  "openclaw": {
+    "extensions": [
+      "./index.js"
+    ]
+  },
+  "scripts": {
+    "test": "node --test",
+    "demo": "node simulate.js examples/two-grids.json"
+  }
+}

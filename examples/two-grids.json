@@ -1,0 +1,9 @@
+{
+  "seconds": 1800,
+  "deadline": 4500,
+  "usage": { "input": 10000, "output": 1500, "cached": 1000 },
+  "regions": [
+    { "id": "west", "score": 1, "ci": [400, 40, 300, 320, 410] },
+    { "id": "east", "score": 0.8, "ci": [380, 350, 20, 30, 300] }
+  ]
+}
