@@ -42,6 +42,12 @@ export function registerAgentCommands(program: Command, args: { agentChannelOpti
       "Run the embedded agent locally (requires model provider API keys in your shell)",
       false,
     )
+    .option("--greenclaw-deadline <utc>", "Schedule this local run before an ISO UTC deadline")
+    .option("--greenclaw-forecast <source>", "Forecast JSON path or gb for live GB intensity")
+    .option(
+      "--greenclaw-seconds <seconds>",
+      "Baseline duration instead of estimation via local Ollama",
+    )
     .option("--deliver", "Send the agent's reply back to the selected channel", false)
     .option("--json", "Output result as JSON", false)
     .option(

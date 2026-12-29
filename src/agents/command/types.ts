@@ -26,6 +26,7 @@ export type AgentRunContext = {
 };
 
 export type AgentCommandOpts = {
+  greenclaw?: import("../greenclaw/controller.js").GreenClawOptions;
   message: string;
   /** Optional image attachments for multimodal messages. */
   images?: ImageContent[];

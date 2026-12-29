@@ -20,6 +20,7 @@ export type { ClientToolDefinition } from "../../command/shared-types.js";
 export type EmbeddedRunTrigger = "cron" | "heartbeat" | "manual" | "memory" | "overflow" | "user";
 
 export type RunEmbeddedPiAgentParams = {
+  greenclaw?: import("../../greenclaw/controller.js").GreenClawOptions;
   sessionId: string;
   sessionKey?: string;
   agentId?: string;

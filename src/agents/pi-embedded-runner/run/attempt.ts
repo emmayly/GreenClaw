@@ -1634,6 +1634,7 @@ export async function runEmbeddedAttempt(
       let promptErrorSource: "prompt" | "compaction" | "precheck" | null = null;
       let prePromptMessageCount = activeSession.messages.length;
       let skipPromptSubmission = false;
+      let detachGreenClaw: (() => void) | undefined;
       try {
         const promptStartedAt = Date.now();
 
@@ -1744,6 +1745,11 @@ export async function runEmbeddedAttempt(
           activeSession.agent.streamFn = googlePromptCacheStreamFn;
         }
 
+        detachGreenClaw = params.greenclawController?.attach(
+          activeSession.agent,
+          runAbortController.signal,
+          params.timeoutMs,
+        );
         const routingSummary = describeProviderRequestRoutingSummary({
           provider: params.provider,
           api: params.model.api,
@@ -2248,6 +2254,7 @@ export async function runEmbeddedAttempt(
             });
         }
       } finally {
+        detachGreenClaw?.();
         clearTimeout(abortTimer);
         if (abortWarnTimer) {
           clearTimeout(abortWarnTimer);

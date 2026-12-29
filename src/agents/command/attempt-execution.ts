@@ -192,6 +192,9 @@ export function runAgentAttempt(params: {
       ? params.sessionEntry?.authProfileOverride
       : undefined;
   if (isCliProvider(params.providerOverride, params.cfg)) {
+    if (params.opts.greenclaw) {
+      throw new Error("GreenClaw requires an embedded model provider");
+    }
     const cliSessionBinding = getCliSessionBinding(params.sessionEntry, params.providerOverride);
     const runCliWithSession = (nextCliSessionId: string | undefined) =>
       runCliAgent({
@@ -285,6 +288,7 @@ export function runAgentAttempt(params: {
   }
 
   return runEmbeddedPiAgent({
+    greenclaw: params.opts.greenclaw,
     sessionId: params.sessionId,
     sessionKey: params.sessionKey,
     agentId: params.sessionAgentId,

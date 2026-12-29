@@ -36,6 +36,7 @@ import {
   FailoverError,
   resolveFailoverStatus,
 } from "../failover-error.js";
+import { GreenClaw, agentPolicy } from "../greenclaw/controller.js";
 import { LiveSessionModelSwitchError } from "../live-model-switch-error.js";
 import { shouldSwitchToLiveModel, clearLiveModelSwitchPending } from "../live-model-switch.js";
 import {
@@ -403,6 +404,12 @@ export async function runEmbeddedPiAgent(
         config: params.config,
         agentId: params.agentId,
       });
+      const policy = params.greenclaw ?? agentPolicy(sessionAgentId, params.trigger);
+      const greenclawController = policy
+        ? new GreenClaw(policy, params.prompt, (event, fields) => {
+            log.info("GreenClaw " + event + " " + JSON.stringify(fields));
+          })
+        : undefined;
       const configuredExecutionContract =
         resolveAgentExecutionContract(params.config, sessionAgentId) ?? "default";
       const strictAgenticActive = isStrictAgenticExecutionContractActive({
@@ -628,6 +635,7 @@ export async function runEmbeddedPiAgent(
           }
 
           const attempt = await runEmbeddedAttemptWithBackend({
+            greenclawController,
             sessionId: params.sessionId,
             sessionKey: resolvedSessionKey,
             trigger: params.trigger,

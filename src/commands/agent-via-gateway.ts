@@ -1,5 +1,6 @@
 import { resolveSendableOutboundReplyParts } from "openclaw/plugin-sdk/reply-payload";
 import { listAgentIds } from "../agents/agent-scope.js";
+import { optionsFromFlags } from "../agents/greenclaw/controller.js";
 import { formatCliCommand } from "../cli/command-format.js";
 import type { CliDeps } from "../cli/deps.types.js";
 import { withProgress } from "../cli/progress.js";
@@ -33,6 +34,9 @@ type GatewayAgentResponse = {
 const NO_GATEWAY_TIMEOUT_MS = 2_147_000_000;
 
 export type AgentCliOpts = {
+  greenclawDeadline?: string;
+  greenclawForecast?: string;
+  greenclawSeconds?: string;
   message: string;
   agent?: string;
   to?: string;
@@ -179,6 +183,7 @@ export async function agentViaGatewayCommand(opts: AgentCliOpts, runtime: Runtim
 
 export async function agentCliCommand(opts: AgentCliOpts, runtime: RuntimeEnv, deps?: CliDeps) {
   const localOpts = {
+    greenclaw: optionsFromFlags(opts),
     ...opts,
     agentId: opts.agent,
     replyAccountId: opts.replyAccount,
