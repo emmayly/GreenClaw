@@ -54,6 +54,7 @@ export async function readGrid(path: string, now: number, recent: Sample[] = [])
   }
   return {
     id,
+    start: Date.parse(start) + offset * SLOT * 1000,
     ci: ci.slice(offset),
     score: performanceScore(
       [...latency, ...recent].toSorted((a, b) => Date.parse(a.at) - Date.parse(b.at)),
@@ -95,5 +96,5 @@ export async function britishGrid(
   if (!ci.length) {
     throw new Error("No current GB forecast");
   }
-  return { id: "GB", ci, score: performanceScore(recent, now) };
+  return { id: "GB", start: now, ci, score: performanceScore(recent, now) };
 }

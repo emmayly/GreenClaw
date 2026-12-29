@@ -1,13 +1,17 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Agent, AgentEvent } from "@mariozechner/pi-agent-core";
-import { estimate, remaining, type Estimate } from "./estimator.js";
-import { energyWh, plan, SLOT } from "./planner.js";
+import { measure, callGrams } from "./accounting.js";
+import { estimate, remaining, assessProgress, type Progress, type Estimate } from "./estimator.js";
+import { plan, SLOT } from "./planner.js";
 import { britishGrid, readGrid, type Sample } from "./signals.js";
+import { StateStore, digest, latencyKey } from "./storage.js";
 
 export type GreenClawOptions = {
   deadline: number;
   forecast: string;
   seconds?: number;
+  checkpoint?: boolean;
+  resume?: boolean;
 };
 type Reporter = (event: string, fields: Record<string, unknown>) => void;
 const system = {
@@ -16,6 +20,7 @@ const system = {
   forecast: (source: string, now: number, signal: AbortSignal, samples: Sample[]) =>
     source === "gb" ? britishGrid(now, signal, samples) : readGrid(source, now, samples),
   estimate,
+  assessProgress,
 };
 
 export function optionsFromFlags(
@@ -24,6 +29,8 @@ export function optionsFromFlags(
     greenclawForecast?: string;
     greenclawSeconds?: string;
     local?: boolean;
+    sessionId?: string;
+    greenclawResume?: boolean;
   },
   now = Date.now(),
 ): GreenClawOptions | undefined {
@@ -32,6 +39,9 @@ export function optionsFromFlags(
     greenclawForecast: forecast,
     greenclawSeconds: duration,
   } = flags;
+  if (flags.greenclawResume && (!flags.sessionId || !stamp)) {
+    throw new Error("Resume requires the original --session-id and --greenclaw-deadline");
+  }
   if (stamp === undefined && forecast === undefined && duration === undefined) {
     return;
   }
@@ -49,7 +59,13 @@ export function optionsFromFlags(
   if (seconds !== undefined && (!Number.isSafeInteger(seconds) || seconds <= 0)) {
     throw new Error("Expected a positive whole number of seconds");
   }
-  return { deadline, forecast, seconds };
+  return {
+    deadline,
+    forecast,
+    seconds,
+    checkpoint: Boolean(flags.sessionId),
+    resume: flags.greenclawResume,
+  };
 }
 
 // Only an operator can opt an agent into automatic scheduling. Never parse a
@@ -58,7 +74,16 @@ export function agentPolicy(
   agentId: string,
   trigger: string | undefined,
   env = process.env,
+  child = false,
 ): GreenClawOptions | undefined {
+  if (child && env.GREENCLAW_CHILD_AGENT) {
+    return agentPolicy(agentId, trigger, {
+      GREENCLAW_AGENT: env.GREENCLAW_CHILD_AGENT,
+      GREENCLAW_WINDOW_SECONDS: env.GREENCLAW_CHILD_WINDOW_SECONDS,
+      GREENCLAW_FORECAST: env.GREENCLAW_CHILD_FORECAST ?? env.GREENCLAW_FORECAST,
+      GREENCLAW_SECONDS: env.GREENCLAW_CHILD_SECONDS,
+    });
+  }
   if (
     !agentId ||
     agentId !== env.GREENCLAW_AGENT ||
@@ -93,7 +118,16 @@ export class GreenClaw {
   private samples: Sample[] = [];
   private lastGrid?: string;
   private endpoint?: string;
-  private intensity?: number;
+  private forecast?: { start: number; ci: number[] };
+  private callStart?: number;
+  private missing = false;
+  private progress?: Progress;
+  private recent: string[] = [];
+  private leaf?: (afterCall: boolean) => string | undefined;
+  private restored = false;
+  private wake = 0;
+  private latencyKey = "";
+  private pending = Promise.resolve();
   private totalGrams = 0;
   private calls = 0;
 
@@ -102,44 +136,170 @@ export class GreenClaw {
     private readonly prompt: string,
     private readonly report: Reporter,
     private readonly clock = system,
+    private readonly store?: StateStore,
   ) {
     this.input = Math.ceil(prompt.length / 4);
+  }
+
+  private task() {
+    return digest([
+      this.prompt,
+      this.options.deadline,
+      this.options.forecast,
+      this.options.seconds,
+    ]);
+  }
+
+  // At a tool boundary, use only the host transcript which produced the checkpoint.
+  // A missing or changed transcript must never cause the original tools to run again.
+  async restore(endpoint: string, leaf: (afterCall: boolean) => string | undefined) {
+    this.leaf = leaf;
+    if (!this.options.resume) {
+      return false;
+    }
+    if (this.restored) {
+      throw new Error("Checkpoint already claimed");
+    }
+    if (!this.store) {
+      throw new Error("Missing GreenClaw state directory");
+    }
+    const saved = await this.store.read(this.task(), endpoint);
+    if (saved.leaf !== leaf(saved.calls > 0)) {
+      throw new Error("GreenClaw transcript changed since suspension");
+    }
+    this.prior = saved.prior;
+    this.calls = saved.calls;
+    this.tools = saved.tools;
+    this.lastCall = saved.lastCall;
+    this.lastGrid = saved.lastGrid;
+    this.progress = saved.progress;
+    this.input = saved.input;
+    this.output = saved.output;
+    this.cached = saved.cached;
+    this.totalGrams = saved.totalGrams;
+    this.missing = saved.incomplete;
+    this.started = saved.calls ? this.clock.now() - saved.active * 1000 : undefined;
+    this.wake = saved.wake;
+    this.restored = true;
+    this.report("restored", { calls: this.calls, tools: this.tools, wake: this.wake });
+    return Boolean(saved.leaf);
+  }
+
+  private async pause(active: number, signal: AbortSignal) {
+    const start = this.clock.now();
+    const wake = start + SLOT * 1000;
+    let saved = false;
+    if (this.options.checkpoint && this.store && this.prior && this.endpoint) {
+      const leaf = this.leaf?.(this.calls > 0);
+      if (!this.calls || leaf) {
+        await this.store.save({
+          version: 1,
+          task: this.task(),
+          endpoint: this.endpoint,
+          leaf,
+          wake,
+          prior: this.prior,
+          active,
+          progress: this.progress,
+          tools: this.tools,
+          calls: this.calls,
+          input: this.input,
+          output: this.output,
+          cached: this.cached,
+          lastCall: this.lastCall,
+          lastGrid: this.lastGrid,
+          totalGrams: this.totalGrams,
+          incomplete: this.missing,
+        });
+        saved = true;
+        this.report("checkpoint", { wake, calls: this.calls });
+      }
+    }
+    try {
+      await this.clock.wait(Math.max(0, wake - this.clock.now()), signal);
+    } finally {
+      if (saved) {
+        await this.store?.clear();
+      }
+    }
+    if (this.started !== undefined) {
+      this.idle += this.clock.now() - start;
+    }
+  }
+
+  private note(text: string) {
+    if (this.prior?.phases) {
+      this.recent.push(text.slice(0, 350));
+      if (this.recent.length > 12) {
+        this.recent.shift();
+      }
+    }
   }
 
   private observe(event: AgentEvent) {
     const now = this.clock.now();
     if (event.type === "tool_execution_end") {
-      this.tools++;
+      if (!event.isError) {
+        this.tools++;
+      }
+      this.note((event.isError ? "failed " : "completed ") + event.toolName);
     }
-    if (event.type === "message_update" && this.requestStart !== undefined) {
-      this.samples.push({
-        at: new Date(now).toISOString(),
-        ms: Math.max(1, now - this.requestStart),
-      });
+    if (
+      event.type === "message_update" &&
+      this.requestStart !== undefined &&
+      event.assistantMessageEvent?.type !== "error"
+    ) {
+      const sample = { at: new Date(now).toISOString(), ms: Math.max(1, now - this.requestStart) };
+      this.samples.push(sample);
       this.requestStart = undefined;
+      const key = this.latencyKey;
+      this.pending = this.pending
+        .then(() => this.store?.record(key, sample))
+        .catch(() => {
+          this.report("telemetry", { reason: "latency write unavailable" });
+        });
     }
     if (event.type !== "message_end" || event.message.role !== "assistant") {
       return;
     }
-    const { input, output, cacheRead, cacheWrite } = event.message.usage;
     this.calls++;
-    this.output += output;
-    this.input = input + cacheWrite;
-    this.cached = cacheRead;
+    const message = event.message;
+    const text =
+      message.content
+        ?.filter((part) => part.type === "text")
+        .map((part) => part.text)
+        .join(" ") ?? "";
+    if (text) {
+      this.note("assistant: " + text);
+    }
+    const usage = measure(message.usage ?? {});
     this.lastCall = now;
-    const wh = energyWh({ input: this.input, output, cached: cacheRead });
-    if (this.intensity !== undefined) {
-      this.totalGrams += (wh * this.intensity) / 1000;
+    if (!usage) {
+      this.missing = true;
+      this.output += Math.ceil(text.length / 4);
+      this.report("usage", {
+        calls: this.calls,
+        tools: this.tools,
+        status: "unavailable",
+        estimatedGrams: null,
+      });
+      return;
+    }
+    this.output += usage.output;
+    this.input = usage.input + usage.cacheWrite;
+    this.cached = usage.cacheRead;
+    const grams = callGrams(usage.wh, this.callStart ?? now, now, this.forecast);
+    if (grams === undefined) {
+      this.missing = true;
+    } else {
+      this.totalGrams += grams;
     }
     this.report("usage", {
       calls: this.calls,
       tools: this.tools,
-      input,
-      output,
-      cacheRead,
-      cacheWrite,
-      wh,
-      estimatedGrams: this.intensity === undefined ? undefined : this.totalGrams,
+      ...usage,
+      callGrams: grams ?? null,
+      estimatedGrams: this.missing ? null : this.totalGrams,
     });
   }
 
@@ -168,10 +328,43 @@ export class GreenClaw {
                   Math.max(1, Math.floor(deadline - this.clock.now() - 2 * SLOT * 1000)),
                 ),
               ]),
+              undefined,
+              undefined,
+              {
+                timeout_seconds: Math.ceil((deadline - this.clock.now()) / 1000),
+                baseline_latency_ms: this.samples.at(-1)?.ms,
+              },
             );
+      }
+      if (
+        this.calls &&
+        this.prior.phases &&
+        this.recent.length &&
+        deadline - this.clock.now() > 2 * SLOT * 1000
+      ) {
+        try {
+          this.progress = await this.clock.assessProgress(
+            this.prior.phases,
+            this.progress ?? { completed: 0, fraction: 0 },
+            this.recent,
+            AbortSignal.any([signal, AbortSignal.timeout(45000)]),
+          );
+          this.report("progress", { ...this.progress, phases: this.prior.phases.length });
+          this.recent = [];
+        } catch {
+          signal.throwIfAborted();
+          this.report("progress", { reason: "using counters" });
+        }
       }
       while (this.clock.now() < deadline) {
         signal.throwIfAborted();
+        // Refresh other runs' and optional background probes' observations.
+        if (this.store) {
+          await this.pending;
+          this.samples = await this.store
+            .history(this.latencyKey, this.clock.now())
+            .catch(() => this.samples);
+        }
         const grid = await this.clock.forecast(
           this.options.forecast,
           this.clock.now(),
@@ -180,7 +373,12 @@ export class GreenClaw {
         );
         const now = this.clock.now();
         const active = this.started === undefined ? 0 : (now - this.started - this.idle) / 1000;
-        const seconds = remaining(this.prior, { active, tools: this.tools, output: this.output });
+        const seconds = remaining(this.prior, {
+          active,
+          tools: this.tools,
+          output: this.output,
+          progress: this.progress,
+        });
         // Live location selection is temporarily disabled. The provider may
         // not expose a serving-region control. Only a future verified routing
         // adapter may offer more grids and apply a placement to an API call.
@@ -212,20 +410,17 @@ export class GreenClaw {
           this.started ??= now;
           this.nextCheck = now + SLOT * 1000;
           this.lastGrid = grid.id;
-          this.intensity = grid.ci[0];
+          this.forecast = { start: grid.start ?? now, ci: grid.ci };
           return;
         }
         // Re-read forecasts after every idle slot, even for longer waits.
-        await this.clock.wait(SLOT * 1000, signal);
-        if (this.started !== undefined) {
-          this.idle += this.clock.now() - now;
-        }
+        await this.pause(active, signal);
       }
     } catch (error) {
       signal.throwIfAborted();
       this.report("immediate", { reason: error instanceof Error ? error.name : "unavailable" });
       this.nextCheck = Infinity;
-      this.intensity = undefined;
+      this.forecast = undefined;
     }
   }
 
@@ -241,17 +436,35 @@ export class GreenClaw {
       const endpoint = model.provider + "/" + model.id;
       if (endpoint !== this.endpoint) {
         this.endpoint = endpoint;
-        this.samples = [];
+        this.latencyKey = latencyKey(endpoint, model.baseUrl, this.options.forecast);
+        this.samples =
+          (await this.store?.history(this.latencyKey, this.clock.now()).catch(() => [])) ?? [];
         this.nextCheck = 0;
+      }
+      if (this.wake) {
+        const delay = Math.max(
+          0,
+          Math.min(this.wake, deadline - 2 * SLOT * 1000) - this.clock.now(),
+        );
+        try {
+          if (delay > 0) {
+            await this.clock.wait(delay, signal);
+          }
+          this.idle += this.started === undefined ? 0 : delay;
+        } finally {
+          this.wake = 0;
+          await this.store?.clear();
+        }
       }
       await this.schedule(model.id, signal, deadline);
       signal.throwIfAborted();
-      this.requestStart = this.clock.now();
+      this.callStart = this.requestStart = this.clock.now();
       return original(model, context, options);
     };
     return () => {
       agent.streamFn = original;
       unsubscribe();
+      return this.pending;
     };
   }
 }

@@ -12,12 +12,20 @@ const workspace = join(home, "workspace");
 const config = join(home, "openclaw.json");
 const grid = join(home, "grid.json");
 const requests = [];
+const restart = process.argv.includes("--restart");
+const marker = join(home, "first-response");
+const hook = new URL("./restart-clock.mjs", import.meta.url).href;
 const server = createServer(async (req, res) => {
   let body = "";
   for await (const part of req) {
     body += part;
   }
   const request = JSON.parse(body);
+  if (request.max_tokens === 8 && request.messages?.[0]?.content === "Reply OK.") {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end('data: {"choices":[{"delta":{"content":"OK"}}]}\n\ndata: [DONE]\n\n');
+    return;
+  }
   requests.push(request);
   const first = requests.length === 1;
   const delta = first
@@ -47,11 +55,14 @@ const server = createServer(async (req, res) => {
         }) +
         "\n\n",
     );
+  if (first && restart) {
+    await writeFile(marker, "ready");
+  }
   chunk(delta, null);
   chunk({}, first ? "tool_calls" : "stop", {
     prompt_tokens: 200,
-    completion_tokens: 10,
-    total_tokens: 210,
+    completion_tokens: restart && first ? 19000 : 10,
+    total_tokens: restart && first ? 19200 : 210,
   });
   res.end("data: [DONE]\n\n");
 });
@@ -63,7 +74,11 @@ try {
   await writeFile(join(workspace, "proof.txt"), "proof-of-tool-execution");
   await writeFile(
     grid,
-    JSON.stringify({ id: "example", start: new Date().toISOString(), ci: [20, 100, 200, 300] }),
+    JSON.stringify({
+      id: "example",
+      start: new Date().toISOString(),
+      ci: restart ? [5, 450, 10, 200, 300, 400] : [20, 100, 200, 300],
+    }),
   );
   await writeFile(
     config,
@@ -86,36 +101,69 @@ try {
       logging: { level: "info", file: join(home, "run.log") },
     }),
   );
-  const { stdout, stderr } = await promisify(execFile)(
+  const probe = await promisify(execFile)(
     process.execPath,
     [
-      "openclaw.mjs",
-      "agent",
-      "--local",
-      "--session-id",
-      "greenclaw-smoke",
-      "--message",
-      "Read proof.txt",
-      "--greenclaw-deadline",
-      new Date(Date.now() + 3600000).toISOString(),
-      "--greenclaw-forecast",
+      "--import",
+      "tsx",
+      "scripts/greenclaw/probe.mjs",
+      "--provider",
+      "fixture",
+      "--model",
+      "fixture",
+      "--forecast",
       grid,
-      "--greenclaw-seconds",
-      "300",
-      "--json",
+      "--base",
+      "http://127.0.0.1:" + server.address().port + "/v1",
     ],
-    {
+    { env: { PATH: process.env.PATH, HOME: home, OPENCLAW_STATE_DIR: join(home, "probe-state") } },
+  );
+  assert.ok(JSON.parse(probe.stdout).ms > 0);
+  const args = [
+    "openclaw.mjs",
+    "agent",
+    "--local",
+    "--timeout",
+    "7200",
+    "--session-id",
+    "greenclaw-smoke",
+    "--message",
+    "Read proof.txt",
+    "--greenclaw-deadline",
+    new Date(Date.now() + 7200000).toISOString(),
+    "--greenclaw-forecast",
+    grid,
+    "--greenclaw-seconds",
+    "300",
+    "--json",
+  ];
+  const run = () =>
+    promisify(execFile)(process.execPath, args, {
       timeout: 300000,
       env: {
         PATH: process.env.PATH,
+        ...(restart ? { NODE_OPTIONS: "--import=" + hook, GREENCLAW_TEST_MARKER: marker } : {}),
         HOME: home,
         OPENCLAW_HOME: home,
         OPENCLAW_STATE_DIR: join(home, "state"),
         OPENCLAW_CONFIG_PATH: config,
       },
-    },
-  );
+    });
+  if (restart) {
+    await assert.rejects(run(), (err) => {
+      assert.equal(err.code, 77, err.stderr?.slice(0, 900));
+      return true;
+    });
+    assert.equal(requests.length, 1);
+    await writeFile(join(workspace, "proof.txt"), "TOOL_REPLAYED");
+    args.push("--greenclaw-resume");
+  }
+  const { stdout, stderr } = await run();
   const output = stdout + stderr;
+  if (restart) {
+    assert.match(output, /GreenClaw restored/);
+    assert.ok(!JSON.stringify(requests).includes("TOOL_REPLAYED"));
+  }
   assert.match(output, /GREENCLAW_OK/);
   assert.equal(requests.length, 2);
   assert.ok(

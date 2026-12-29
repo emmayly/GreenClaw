@@ -1,6 +1,8 @@
 import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
+import { join } from "node:path";
 import type { ThinkLevel } from "../../auto-reply/thinking.js";
+import { resolveStateDir } from "../../config/paths.js";
 import { ensureContextEnginesInitialized } from "../../context-engine/init.js";
 import { resolveContextEngine } from "../../context-engine/registry.js";
 import { emitAgentPlanEvent } from "../../infra/agent-events.js";
@@ -8,6 +10,7 @@ import { sleepWithAbort } from "../../infra/backoff.js";
 import { formatErrorMessage } from "../../infra/errors.js";
 import { getGlobalHookRunner } from "../../plugins/hook-runner-global.js";
 import { enqueueCommandInLane } from "../../process/command-queue.js";
+import { isSubagentSessionKey } from "../../routing/session-key.js";
 import { normalizeOptionalString } from "../../shared/string-coerce.js";
 import { sanitizeForLog } from "../../terminal/ansi.js";
 import { isMarkdownCapableMessageChannel } from "../../utils/message-channel.js";
@@ -37,6 +40,7 @@ import {
   resolveFailoverStatus,
 } from "../failover-error.js";
 import { GreenClaw, agentPolicy } from "../greenclaw/controller.js";
+import { StateStore } from "../greenclaw/storage.js";
 import { LiveSessionModelSwitchError } from "../live-model-switch-error.js";
 import { shouldSwitchToLiveModel, clearLiveModelSwitchPending } from "../live-model-switch.js";
 import {
@@ -404,11 +408,24 @@ export async function runEmbeddedPiAgent(
         config: params.config,
         agentId: params.agentId,
       });
-      const policy = params.greenclaw ?? agentPolicy(sessionAgentId, params.trigger);
+      const policy =
+        params.greenclaw ??
+        agentPolicy(
+          sessionAgentId,
+          params.trigger,
+          process.env,
+          Boolean(params.spawnedBy) || isSubagentSessionKey(params.sessionKey),
+        );
       const greenclawController = policy
-        ? new GreenClaw(policy, params.prompt, (event, fields) => {
-            log.info("GreenClaw " + event + " " + JSON.stringify(fields));
-          })
+        ? new GreenClaw(
+            policy,
+            params.prompt,
+            (event, fields) => {
+              log.info("GreenClaw " + event + " " + JSON.stringify(fields));
+            },
+            undefined,
+            new StateStore(join(resolveStateDir(), "greenclaw"), params.sessionFile),
+          )
         : undefined;
       const configuredExecutionContract =
         resolveAgentExecutionContract(params.config, sessionAgentId) ?? "default";

@@ -30,3 +30,13 @@ jobs:
       - run: node --import tsx --test scripts/greenclaw/*.test.mjs
       - run: node scripts/tsdown-build.mjs
       - run: node scripts/greenclaw/smoke.mjs
+      - run: node scripts/greenclaw/smoke.mjs --restart
+  forecast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install pandas==2.3.3 numpy==2.2.6
+      - run: python scripts/greenclaw/test_ensembleci.py

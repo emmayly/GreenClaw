@@ -63,6 +63,7 @@ import {
 import { DEFAULT_CONTEXT_TOKENS } from "../../defaults.js";
 import { resolveOpenClawDocsPath } from "../../docs-path.js";
 import { isTimeoutError } from "../../failover-error.js";
+import { digest } from "../../greenclaw/storage.js";
 import { resolveHeartbeatPromptForSystemPrompt } from "../../heartbeat-system-prompt.js";
 import { resolveImageSanitizationLimits } from "../../image-sanitization.js";
 import { buildModelAliasLines } from "../../model-alias-lines.js";
@@ -1634,7 +1635,7 @@ export async function runEmbeddedAttempt(
       let promptErrorSource: "prompt" | "compaction" | "precheck" | null = null;
       let prePromptMessageCount = activeSession.messages.length;
       let skipPromptSubmission = false;
-      let detachGreenClaw: (() => void) | undefined;
+      let detachGreenClaw: (() => Promise<void>) | undefined;
       try {
         const promptStartedAt = Date.now();
 
@@ -1745,6 +1746,23 @@ export async function runEmbeddedAttempt(
           activeSession.agent.streamFn = googlePromptCacheStreamFn;
         }
 
+        const continueGreenClaw = await params.greenclawController?.restore(
+          params.model.provider + "/" + params.model.id,
+          (afterCall) => {
+            const leaf = sessionManager?.getLeafEntry();
+            if (afterCall) {
+              return leaf?.type === "message" && leaf.message.role === "toolResult"
+                ? digest(leaf)
+                : undefined;
+            }
+            // Pi defers the first disk flush until an assistant message exists.
+            // In an existing session the new user message is already durable.
+            const flushed = sessionManager
+              ?.getEntries()
+              .some((entry) => entry.type === "message" && entry.message.role === "assistant");
+            return flushed && leaf ? digest(leaf) : undefined;
+          },
+        );
         detachGreenClaw = params.greenclawController?.attach(
           activeSession.agent,
           runAbortController.signal,
@@ -1969,7 +1987,13 @@ export async function runEmbeddedAttempt(
 
             // Only pass images option if there are actually images to pass
             // This avoids potential issues with models that don't expect the images parameter
-            if (imageResult.images.length > 0) {
+            if (continueGreenClaw) {
+              const role = activeSession.messages.at(-1)?.role;
+              if (role !== "toolResult" && role !== "user") {
+                throw new Error("Cannot continue without the saved message");
+              }
+              await abortable(activeSession.agent.continue());
+            } else if (imageResult.images.length > 0) {
               await abortable(
                 activeSession.prompt(effectivePrompt, { images: imageResult.images }),
               );
@@ -2254,7 +2278,7 @@ export async function runEmbeddedAttempt(
             });
         }
       } finally {
-        detachGreenClaw?.();
+        await detachGreenClaw?.();
         clearTimeout(abortTimer);
         if (abortWarnTimer) {
           clearTimeout(abortWarnTimer);

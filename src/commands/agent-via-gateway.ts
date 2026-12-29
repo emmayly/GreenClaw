@@ -35,6 +35,7 @@ const NO_GATEWAY_TIMEOUT_MS = 2_147_000_000;
 
 export type AgentCliOpts = {
   greenclawDeadline?: string;
+  greenclawResume?: boolean;
   greenclawForecast?: string;
   greenclawSeconds?: string;
   message: string;
